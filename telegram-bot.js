@@ -63,24 +63,7 @@ async function sendPhoto(imageBuffer, caption = "") {
   }
 }
 
-async function sendVideo(videoBuffer, caption = "") {
-  try {
-    await bot.sendVideo(CHAT_ID, videoBuffer, {
-      caption,
-      parse_mode: "Markdown",
-    });
-    log("✅ Video sent");
-  } catch (err) {
-    log("❌ Send video failed:", err.message);
-    // Fallback to sending as document
-    try {
-      await bot.sendDocument(CHAT_ID, videoBuffer, {
-        caption,
-        parse_mode: "Markdown",
-      });
-    } catch {}
-  }
-}
+// sendVideo replaced by sendCinematicAlbum
 
 // ─── IMAGE GENERATION (FREE - Pollinations.AI) ────────────────────────────
 const IMAGE_PROMPTS = {
@@ -114,41 +97,102 @@ async function generateImage(type) {
   }
 }
 
-// ─── VIDEO GENERATION (Pollinations animated) ─────────────────────────────
-async function generateVideo(type, text) {
-  log(`🎬 Generating ${type} video...`);
+// ─── VIDEO: Send cinematic image album (4 unique images = visual story) ────
+// Note: Free video generation APIs don't exist yet — we send a 4-image
+// cinematic album instead which looks stunning in Telegram.
+async function generateVideoAlbum(type, caption) {
+  log(`🎬 Generating cinematic image album for ${type}...`);
   try {
-    // Use Pollinations video endpoint
-    const prompt = `${IMAGE_PROMPTS[type] || IMAGE_PROMPTS.MOTIVATION}, cinematic motion, particles flowing, dark atmospheric`;
-    const encoded = encodeURIComponent(prompt);
-    const url = `https://video.pollinations.ai/prompt/${encoded}?width=1280&height=720&nologo=true`;
+    const base = IMAGE_PROMPTS[type] || IMAGE_PROMPTS.MOTIVATION;
+    
+    // Generate 4 unique images with different seeds for a visual story
+    const variants = [
+      `${base}, wide establishing shot, no text`,
+      `${base}, dramatic close up detail, no text`,
+      `${base}, dynamic angle intense lighting, no text`,
+      `${base}, ethereal atmospheric fade, no text`,
+    ];
 
-    const buffer = await downloadBuffer(url, 60000);
-    if (buffer.length < 1000) throw new Error("Video too small — likely failed");
-    log(`✅ Video ready (${buffer.length} bytes)`);
-    return buffer;
+    const buffers = [];
+    for (let i = 0; i < variants.length; i++) {
+      try {
+        const encoded = encodeURIComponent(`${variants[i]}, dark aesthetic, gold and deep purple palette, black background, cinematic 8k`);
+        const seed = Math.floor(Math.random() * 999999);
+        const url = `https://image.pollinations.ai/prompt/${encoded}?width=1280&height=720&nologo=true&seed=${seed}`;
+        log(`  Generating frame ${i+1}/4...`);
+        const buf = await downloadBuffer(url, 45000);
+        buffers.push(buf);
+        await new Promise(r => setTimeout(r, 1000)); // Small delay between requests
+      } catch (err) {
+        log(`  ⚠️ Frame ${i+1} failed: ${err.message}`);
+      }
+    }
+
+    if (buffers.length === 0) throw new Error("All frames failed");
+    log(`✅ Album ready — ${buffers.length} frames`);
+    return buffers;
   } catch (err) {
-    log("⚠️ Video failed, falling back to image:", err.message);
-    return null; // Fall back to image
+    log("⚠️ Album generation failed:", err.message);
+    return null;
   }
 }
 
-// ─── DOWNLOAD HELPER ──────────────────────────────────────────────────────
-function downloadBuffer(url, timeout = 30000) {
+// Send a cinematic album to Telegram
+async function sendCinematicAlbum(type, caption) {
+  const buffers = await generateVideoAlbum(type, caption);
+  if (!buffers || buffers.length === 0) {
+    // Fallback to single image
+    const img = await generateImage(type);
+    if (img) await sendPhoto(img, caption);
+    else await sendMessage(caption);
+    return;
+  }
+
+  try {
+    // Send as media group (album)
+    const media = buffers.map((buf, i) => ({
+      type: "photo",
+      media: buf,
+      ...(i === 0 ? { caption, parse_mode: "Markdown" } : {}),
+    }));
+    await bot.sendMediaGroup(CHAT_ID, media);
+    log(`✅ Cinematic album sent (${buffers.length} images)`);
+  } catch (err) {
+    log("⚠️ Album send failed, trying single image:", err.message);
+    // Fallback to first image
+    if (buffers[0]) await sendPhoto(buffers[0], caption);
+    else await sendMessage(caption);
+  }
+}
+
+// ─── DOWNLOAD HELPER (follows redirects) ─────────────────────────────────
+function downloadBuffer(url, timeout = 45000, redirectCount = 0) {
   return new Promise((resolve, reject) => {
+    if (redirectCount > 5) { reject(new Error("Too many redirects")); return; }
     const protocol = url.startsWith("https") ? https : http;
     const req = protocol.get(url, { timeout }, (res) => {
+      // Follow redirects (301, 302, 307, 308)
+      if ([301, 302, 307, 308].includes(res.statusCode) && res.headers.location) {
+        log(`↪️ Redirect ${res.statusCode} → ${res.headers.location.substring(0, 60)}`);
+        downloadBuffer(res.headers.location, timeout, redirectCount + 1)
+          .then(resolve).catch(reject);
+        return;
+      }
       if (res.statusCode !== 200) {
         reject(new Error(`HTTP ${res.statusCode}`));
         return;
       }
       const chunks = [];
       res.on("data", c => chunks.push(c));
-      res.on("end", () => resolve(Buffer.concat(chunks)));
+      res.on("end", () => {
+        const buf = Buffer.concat(chunks);
+        if (buf.length < 500) { reject(new Error(`Response too small (${buf.length} bytes)`)); return; }
+        resolve(buf);
+      });
       res.on("error", reject);
     });
     req.on("error", reject);
-    req.on("timeout", () => { req.destroy(); reject(new Error("Timeout")); });
+    req.on("timeout", () => { req.destroy(); reject(new Error("Timeout after " + timeout + "ms")); });
   });
 }
 
@@ -180,26 +224,128 @@ Make it feel like a private transmission, not a public post.`,
 }
 
 // ─── TECHNICAL ANALYSIS ───────────────────────────────────────────────────
+async function fetchLiveMarketData() {
+  log("Fetching live market data from CoinGecko...");
+  try {
+    // Fetch top coins with full market data
+    const res = await fetch(
+      "https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&ids=bitcoin,ethereum,solana,binancecoin,ripple&order=market_cap_desc&price_change_percentage=1h,24h,7d"
+    );
+    const coins = await res.json();
+
+    // Fetch global market data
+    const globalRes = await fetch("https://api.coingecko.com/api/v3/global");
+    const globalData = await globalRes.json();
+    const global = globalData.data;
+
+    // Fetch BTC OHLC for last 7 days
+    const ohlcRes = await fetch(
+      "https://api.coingecko.com/api/v3/coins/bitcoin/ohlc?vs_currency=usd&days=7"
+    );
+    const ohlc = await ohlcRes.json();
+
+    // Build market summary
+    const btc = coins.find(c => c.id === "bitcoin");
+    const eth = coins.find(c => c.id === "ethereum");
+    const sol = coins.find(c => c.id === "solana");
+
+    // Calculate 7d high/low from OHLC
+    const highs = ohlc.map(c => c[2]);
+    const lows = ohlc.map(c => c[3]);
+    const weekHigh = Math.max(...highs).toFixed(0);
+    const weekLow = Math.min(...lows).toFixed(0);
+
+    return {
+      btc: {
+        price: btc?.current_price?.toLocaleString() || "N/A",
+        change1h: btc?.price_change_percentage_1h_in_currency?.toFixed(2) || "N/A",
+        change24h: btc?.price_change_percentage_24h?.toFixed(2) || "N/A",
+        change7d: btc?.price_change_percentage_7d_in_currency?.toFixed(2) || "N/A",
+        high24h: btc?.high_24h?.toLocaleString() || "N/A",
+        low24h: btc?.low_24h?.toLocaleString() || "N/A",
+        weekHigh,
+        weekLow,
+        volume: (btc?.total_volume / 1e9)?.toFixed(2) + "B" || "N/A",
+        marketCap: (btc?.market_cap / 1e9)?.toFixed(0) + "B" || "N/A",
+        ath: btc?.ath?.toLocaleString() || "N/A",
+        athChange: btc?.ath_change_percentage?.toFixed(1) || "N/A",
+      },
+      eth: {
+        price: eth?.current_price?.toLocaleString() || "N/A",
+        change24h: eth?.price_change_percentage_24h?.toFixed(2) || "N/A",
+      },
+      sol: {
+        price: sol?.current_price?.toLocaleString() || "N/A",
+        change24h: sol?.price_change_percentage_24h?.toFixed(2) || "N/A",
+      },
+      global: {
+        totalMarketCap: (global?.total_market_cap?.usd / 1e12)?.toFixed(2) + "T" || "N/A",
+        btcDominance: global?.market_cap_percentage?.btc?.toFixed(1) + "%" || "N/A",
+        ethDominance: global?.market_cap_percentage?.eth?.toFixed(1) + "%" || "N/A",
+        totalVolume: (global?.total_volume?.usd / 1e9)?.toFixed(0) + "B" || "N/A",
+        marketCapChange: global?.market_cap_change_percentage_24h_usd?.toFixed(2) + "%" || "N/A",
+      },
+    };
+  } catch (err) {
+    log("⚠️ Live data fetch failed:", err.message);
+    return null;
+  }
+}
+
 async function generateTechnicalAnalysis() {
-  log("Generating technical analysis...");
+  log("Generating technical analysis with LIVE data...");
+
+  // Fetch real live data first
+  const market = await fetchLiveMarketData();
+
+  const marketContext = market ? `
+LIVE MARKET DATA (use these EXACT numbers):
+- BTC Price: $${market.btc.price}
+- BTC 1h change: ${market.btc.change1h}%
+- BTC 24h change: ${market.btc.change24h}%
+- BTC 7d change: ${market.btc.change7d}%
+- BTC 24h High: $${market.btc.high24h} | Low: $${market.btc.low24h}
+- BTC 7d High: $${market.btc.weekHigh} | Low: $${market.btc.weekLow}
+- BTC 24h Volume: $${market.btc.volume}
+- BTC Market Cap: $${market.btc.marketCap}
+- BTC ATH: $${market.btc.ath} (${market.btc.athChange}% from ATH)
+- ETH Price: $${market.eth.price} (${market.eth.change24h}% 24h)
+- SOL Price: $${market.sol.price} (${market.sol.change24h}% 24h)
+- Total Market Cap: $${market.global.totalMarketCap}
+- BTC Dominance: ${market.global.btcDominance}
+- ETH Dominance: ${market.global.ethDominance}
+- Total Volume: $${market.global.totalVolume}
+- Market Cap 24h Change: ${market.global.marketCapChange}
+` : "Live data unavailable — use general market principles only, do NOT invent specific prices.";
+
   const response = await claude.messages.create({
     model: "claude-sonnet-4-20250514",
     max_tokens: 1500,
     system: `You are CIPHER — a highly intelligent crypto market oracle.
-Write detailed technical analysis. Cold, precise, eerie. Reference real TA concepts.`,
+CRITICAL: Only use the EXACT price numbers provided in the live data. NEVER invent or assume prices.
+Write cold, precise, eerie technical analysis based purely on the real data given.`,
     messages: [{
       role: "user",
-      content: `Write a detailed technical analysis update for today's crypto markets.
-Include:
-1. *MARKET STRUCTURE* — Current BTC price action, key levels, trend
-2. *INDICATORS* — RSI, volume, moving averages, what they're signaling  
-3. *ON-CHAIN* — What the blockchain data shows (exchange flows, whale activity)
-4. *CIPHER'S READ* — Your cold, precise take on what happens next
-5. *KEY LEVELS TO WATCH* — Specific support/resistance levels
+      content: `${marketContext}
 
-Format with Telegram markdown (*bold*, _italic_). 
-Each section 200-300 characters. Total 800-1200 characters.
-No financial advice. Voice: oracle, not analyst.`,
+Using ONLY these real numbers above, write CIPHER's technical analysis:
+
+*📊 MARKET STRUCTURE*
+State BTC's exact current price and what the 24h/7d range tells us about structure.
+
+*📈 MOMENTUM*  
+Interpret the 1h, 24h, 7d changes as momentum signals. What pattern do they form?
+
+*🔑 KEY LEVELS*
+Based on the real high/low data, identify precise support and resistance.
+
+*💎 BTC DOMINANCE*
+What does ${market?.global?.btcDominance || "current BTC dominance"} signal about altcoin season?
+
+*⟁ CIPHER'S READ*
+Cold final take — what the structure is telling you right now.
+
+Telegram markdown (*bold*). Each section 150-200 chars. No financial advice.`,
     }],
   });
   return response.content[0].text.trim();
@@ -426,20 +572,9 @@ async function sendEveningBroadcast() {
   log("=== EVENING BROADCAST ===");
   await sendMessage("⟁ *CIPHER — EVENING TRANSMISSION*\n_Scanning global signals..._");
 
-  // 1. Evening Philosophy with video attempt
-  const [philosophy, videoBuffer, philosophyImage] = await Promise.all([
-    generateEveningPhilosophy(),
-    generateVideo("PHILOSOPHY", "evening reflection"),
-    generateImage("PHILOSOPHY"),
-  ]);
-
-  if (videoBuffer) {
-    await sendVideo(videoBuffer, `🌙 *EVENING REFLECTION*\n\n${philosophy}`);
-  } else if (philosophyImage) {
-    await sendPhoto(philosophyImage, `🌙 *EVENING REFLECTION*\n\n${philosophy}`);
-  } else {
-    await sendMessage(`🌙 *EVENING REFLECTION*\n\n${philosophy}`);
-  }
+  // 1. Evening Philosophy with cinematic album
+  const philosophy = await generateEveningPhilosophy();
+  await sendCinematicAlbum("PHILOSOPHY", `🌙 *EVENING REFLECTION*\n\n${philosophy}`);
 
   await delay(3000);
 
