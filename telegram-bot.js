@@ -654,23 +654,29 @@ function delay(ms) {
 // ══════════════════════════════════════════════════════════════
 
 bot.onText(/\/start/, async (msg) => {
-  await sendMessage(`⟁ *CIPHER ACTIVATED*
+  await sendMessage(`⟁ *CIPHER BOT ACTIVATED*
 
-_The oracle is online._
+*📸 REPLY ENGINE:*
+→ Send a screenshot of any post
+→ Or paste any text directly
+→ Get 5 CIPHER replies instantly
+_Ranked from cold to surgical_
 
-I will send you:
-🌅 Morning transmission at *6AM UTC*
-🌙 Evening transmission at *5PM UTC*  
-🚨 Breaking alerts when markets move ±10%
+*📅 AUTO BROADCASTS:*
+🌅 6AM UTC — Morning transmission
+🌙 5PM UTC — Evening transmission
+🚨 Breaking alerts on ±10% moves
 
-*Available commands:*
-/morning — Trigger morning broadcast now
-/evening — Trigger evening broadcast now
-/news — Latest crypto news
+*⚡ ON-DEMAND:*
+/morning — Morning broadcast now
+/evening — Evening broadcast now
+/news — Crypto news intel
 /war — Geopolitical update
 /ta — Technical analysis
 /motivation — Morning motivation
-/status — Bot status`);
+/status — Bot status
+
+_The oracle is watching._ ⟁`);
 });
 
 bot.onText(/\/morning/, async () => {
@@ -725,6 +731,177 @@ bot.onText(/\/status/, async () => {
 🎬 Videos: Enabled
 
 _All systems operational._`);
+});
+
+// ══════════════════════════════════════════════════════════════
+// SECTION — SCREENSHOT & TEXT REPLY ENGINE
+// ══════════════════════════════════════════════════════════════
+
+const CIPHER_REPLY_SYSTEM = `You are CIPHER — a cold, precise, deeply intelligent crypto oracle.
+You are analyzing a post from another account and generating reply options.
+
+CIPHER's voice:
+- Never sycophantic. Never generic.
+- Speaks in certainties, not opinions
+- Challenges framing without being rude
+- Adds layers the original post missed
+- Short, dense, unforgettable sentences
+- No hashtags. No emojis except ⟁ max once per reply
+- Under 280 characters per reply
+- Reads like it was written by someone who has seen 3 full cycles
+
+You will generate exactly 5 replies ranked by aggression level:
+1 = Coldly agrees but adds a deeper layer they missed
+2 = Surgical — reframes their point more precisely  
+3 = Adds critical context or data they overlooked
+4 = Contrarian — challenges their conclusion with logic
+5 = Demolishes the framing entirely with cold precision
+
+Return ONLY valid JSON array of exactly 5 strings:
+["reply1","reply2","reply3","reply4","reply5"]`;
+
+async function generateReplies(content, isImage = false) {
+  log(`Generating CIPHER replies for ${isImage ? "screenshot" : "text"}...`);
+
+  let messages;
+
+  if (isImage) {
+    // Vision mode — analyze screenshot
+    messages = [{
+      role: "user",
+      content: [
+        {
+          type: "image",
+          source: {
+            type: "base64",
+            media_type: "image/jpeg",
+            data: content,
+          }
+        },
+        {
+          type: "text",
+          text: `This is a screenshot of a post from a crypto/finance account on social media.
+Read it carefully. Understand what they're claiming, the tone, and the data they're using.
+
+Generate 5 CIPHER reply options ranked from least to most aggressive.
+Each reply must be under 280 characters.
+Return ONLY valid JSON: ["reply1","reply2","reply3","reply4","reply5"]`
+        }
+      ]
+    }];
+  } else {
+    // Text mode
+    messages = [{
+      role: "user",
+      content: `This is a post from a crypto/finance account on social media:
+
+"${content}"
+
+Generate 5 CIPHER reply options ranked from least to most aggressive.
+Each reply must be under 280 characters.
+Return ONLY valid JSON: ["reply1","reply2","reply3","reply4","reply5"]`
+    }];
+  }
+
+  const response = await claude.messages.create({
+    model: "claude-sonnet-4-20250514",
+    max_tokens: 1000,
+    system: CIPHER_REPLY_SYSTEM,
+    messages,
+  });
+
+  const raw = response.content[0].text.trim();
+  try {
+    const replies = JSON.parse(raw.replace(/```json|```/g, "").trim());
+    if (!Array.isArray(replies) || replies.length < 5) throw new Error("Invalid");
+    return replies;
+  } catch {
+    // Fallback parse
+    const lines = raw.split("\n").filter(l => l.trim().length > 20);
+    return lines.slice(0, 5);
+  }
+}
+
+function formatReplies(replies) {
+  const labels = [
+    "1️⃣  *Adds depth* — agrees, goes deeper",
+    "2️⃣  *Surgical* — reframes precisely",
+    "3️⃣  *Context* — adds what they missed",
+    "4️⃣  *Contrarian* — challenges their logic",
+    "5️⃣  *Demolition* — dismantles the framing",
+  ];
+
+  let msg = "⟁ *CIPHER REPLY OPTIONS*\n_Ranked by aggression — 1 = cold, 5 = surgical_\n\n";
+  replies.forEach((reply, i) => {
+    msg += `${labels[i]}\n\`\`\`${reply}\`\`\`\n\n`;
+  });
+  msg += "_Tap and hold any reply to copy it_";
+  return msg;
+}
+
+// ── Handle screenshot (photo message) ────────────────────────
+bot.on("photo", async (msg) => {
+  if (msg.chat.id.toString() !== CHAT_ID) return;
+
+  log("📸 Screenshot received — generating replies...");
+  await sendMessage("⟁ *Reading the post...*\n_Generating 5 CIPHER replies_");
+
+  try {
+    // Get highest resolution photo
+    const photo = msg.photo[msg.photo.length - 1];
+    const fileInfo = await bot.getFile(photo.file_id);
+    const fileUrl = `https://api.telegram.org/file/bot${process.env.TELEGRAM_BOT_TOKEN}/${fileInfo.file_path}`;
+
+    // Download image
+    const imageBuffer = await new Promise((resolve, reject) => {
+      https.get(fileUrl, (res) => {
+        const chunks = [];
+        res.on("data", c => chunks.push(c));
+        res.on("end", () => resolve(Buffer.concat(chunks)));
+        res.on("error", reject);
+      }).on("error", reject);
+    });
+
+    // Convert to base64
+    const base64 = imageBuffer.toString("base64");
+
+    // Generate replies
+    const replies = await generateReplies(base64, true);
+    const formatted = formatReplies(replies);
+    await sendMessage(formatted);
+
+    log("✅ Screenshot replies sent");
+  } catch (err) {
+    log("❌ Screenshot reply failed:", err.message);
+    await sendMessage(`❌ Failed to analyze screenshot: ${err.message}`);
+  }
+});
+
+// ── Handle pasted text (any non-command message) ──────────────
+bot.on("message", async (msg) => {
+  if (msg.chat.id.toString() !== CHAT_ID) return;
+  if (msg.photo) return; // handled above
+  if (!msg.text) return;
+  if (msg.text.startsWith("/")) return; // ignore commands
+
+  // Must be at least 30 chars to be worth analyzing
+  if (msg.text.length < 30) {
+    await sendMessage("⟁ _Paste a full post or send a screenshot for CIPHER to reply to._");
+    return;
+  }
+
+  log(`💬 Text received (${msg.text.length} chars) — generating replies...`);
+  await sendMessage("⟁ *Reading the post...*\n_Generating 5 CIPHER replies_");
+
+  try {
+    const replies = await generateReplies(msg.text, false);
+    const formatted = formatReplies(replies);
+    await sendMessage(formatted);
+    log("✅ Text replies sent");
+  } catch (err) {
+    log("❌ Text reply failed:", err.message);
+    await sendMessage(`❌ Failed: ${err.message}`);
+  }
 });
 
 // ══════════════════════════════════════════════════════════════
